@@ -1,0 +1,11 @@
+# 技術スタック（docs/design/handle_inquiry.md）
+langgraph==1.2.12             # オーケストレーション
+anthropic==1.7.0              # LLM（Claude API）
+chromadb==1.5.9               # ベクトル DB
+sentence-transformers==6.1.0  # RAG 用 Embedding
+pypdf==6.19.0                 # 社内ドキュメント PDF のテキスト抽出
+pydantic==2.13.5              # AI 判断の出力スキーマ
+python-dotenv==1.2.3          # .env の読み込み
+
+# 開発用
+pytest==9.1.1
