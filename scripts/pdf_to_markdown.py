@@ -66,12 +66,16 @@ def normalize(text: str) -> str:
 
 def extract_pages(path: Path) -> list[list[str]]:
     """PDF をページごとの行リストとして読み出す。"""
-
+    # PDFファイルの読み込み 
     reader = pypdf.PdfReader(path)
     pages: list[list[str]] = []
+    # ページループ
     for page in reader.pages:
+        # 各ページのテキストの抽出
         raw = page.extract_text() or ""
+        # テキストを行ごとに分割
         lines = [normalize(line) for line in raw.splitlines()]
+        # 空行と装飾罫線（---など）を除外
         pages.append([line for line in lines if line and not RULE_RE.match(line)])
     return pages
 
@@ -227,27 +231,37 @@ def split_long_sections(markdown: str, limit: int = 1200) -> str:
     効かなくなるため、保険として文字数で割る。
     """
 
+    # 「見出し＋本文」のセットに分割
     blocks = re.split(r"^(## .+)$", markdown, flags=re.MULTILINE)
     out: list[str] = []
     pending_heading = ""
+
+    # ブロックループ
     for block in blocks:
+        # 見出しがあれば、見出しを保存し、本文をappendし、次のブロックへ
         if block.startswith("## "):
             pending_heading = block
             out.append(block)
             continue
+        # 追加した本文が、文字数制限以下であれば、本文をapendし、次のブロックへ
         if len(block) <= limit:
             out.append(block)
             continue
-        # 段落境界を優先して limit 以下に割り、2 つ目以降は連番の見出しを振る。
+        # 文字数制限を超過した際の処理
+        # 段落で分割
         paragraphs = [p for p in block.split("\n") if p.strip()]
         chunks: list[list[str]] = [[]]
         size = 0
+        # 段落ループ
         for paragraph in paragraphs:
+            # チャンク長さが、長さ制限を超える場合に、新しいチャンクを用意する
             if size + len(paragraph) > limit and chunks[-1]:
                 chunks.append([])
                 size = 0
+            # 最後のチャンクに該当段落を追加する 
             chunks[-1].append(paragraph)
             size += len(paragraph)
+        # チャンクに見出しをつける
         base = pending_heading[3:].strip() if pending_heading else "本文"
         parts = ["\n" + "\n".join(chunks[0]) + "\n"]
         for number, chunk in enumerate(chunks[1:], start=2):
@@ -258,9 +272,13 @@ def split_long_sections(markdown: str, limit: int = 1200) -> str:
 
 
 def convert(pdf_path: Path, out_dir: Path) -> tuple[Path, int]:
+    # タイトルの抽出
     title = re.sub(r"^\d+[_\s]*", "", pdf_path.stem)
+    # PDFでテキストデータをページ・行ごとのリスト形式に変換
     pages = extract_pages(pdf_path)
+    # ヘッダー・フッターの除外　→ 目次の除外
     lines = drop_table_of_contents(drop_running_headers(pages))
+    # 見出しをmd形式（#）に変換　→ 本文なしの見出しの除外　→ 本文をチャンクごとに分割(1200文字いない)
     markdown = split_long_sections(drop_empty_sections(to_markdown(title, lines)))
 
     out_path = out_dir / f"{pdf_path.stem}.md"

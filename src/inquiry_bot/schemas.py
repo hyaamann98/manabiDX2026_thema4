@@ -34,10 +34,22 @@ class PriorityDecision(BaseModel):
 
 
 class DocumentDecision(BaseModel):
-    """社内ドキュメントに記載されているか？（A-② 前半 / PoC 対象）"""
+    """社内ドキュメントだけで自動回答してよいか（A-② 前半 / PoC 対象）。
 
-    found: bool = Field(description="候補ドキュメントだけで回答できるなら true")
-    document_id: str = Field(description="根拠とするドキュメント ID。見つからなければ空文字")
+    リランクで絞り込んだ候補を読み、「関連しているか」ではなく
+    「これで問い合わせ者の用が足りるか」を判断する。
+    """
+
+    inquiry_type: Literal["question", "request"] = Field(
+        description="担当者の作業が必要な依頼なら request、手順や規程を知れば済む質問なら question"
+    )
+    found: bool = Field(
+        description="候補ドキュメントだけで問い合わせ者が自己解決できるなら true。"
+        "作業依頼（request）の場合は必ず false"
+    )
+    document_ids: list[str] = Field(
+        description="根拠とするドキュメント ID の一覧。found が false なら空配列"
+    )
     reason: str = Field(description="判断理由（1〜2 文）")
 
 

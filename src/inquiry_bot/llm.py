@@ -151,15 +151,15 @@ class ClaudeJudge(Judge):
         ]
         return "\n\n".join(blocks) if blocks else "（候補なし）"
 
-    # RAG検索結果をClaudeに投げて、回答可能かを尋ねる
-    # ※ 現在は search_documents ノードが類似度の閾値で判定するため呼ばれない。
-    #   旧方式との比較・切り戻しのために残している。
+    # リランクで絞り込んだ候補を Claude に読ませ、自動回答してよいかを尋ねる。
+    # リランカーは「関連しているか」までしか判定できないため、
+    # 「作業依頼ではないか」「その文書で用が足りるか」はここで見る。
     def judge_document(self, inquiry: str, candidates: list[dict[str, Any]]) -> DocumentDecision:
         return self._decide(
             "document_relevance",
             DocumentDecision,
             f"# 問い合わせ本文\n{inquiry}\n\n"
-            f"# 検索された社内ドキュメント候補\n{self._format_documents(candidates)}",
+            f"# 絞り込まれた社内ドキュメント候補\n{self._format_documents(candidates)}",
         )
 
     def answer_from_document(

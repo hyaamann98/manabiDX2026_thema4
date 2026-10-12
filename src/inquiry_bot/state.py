@@ -17,15 +17,11 @@ class InquiryState(TypedDict, total=False):
     inquiry_id: str
     inquirer: str
     original_text: str
-    #: 追加説明を反映した最新の問い合わせ本文。判定は常にこちらを見る。
     inquiry_text: str
-    #: モック用。問い合わせ者が返してくる追加説明を先頭から消費する。
-    pending_followups: list[str]
 
     # --- 途中経過 ---
-    clarify_rounds: int
-    #: harassment / vehicle_accident / internal_document / it / department_routing /
-    #: out_of_scope / awaiting_details
+    #: harassment / vehicle_accident / internal_document /
+    #: it_vendor_handoff / it_internal_handoff / department_routing / out_of_scope
     category: str
     #: IT 関連のときのみ vendor / internal。
     it_route: str
@@ -42,7 +38,7 @@ class InquiryState(TypedDict, total=False):
     reply: str
     #: 人が引き継ぐ内容。人手対応が不要なら空文字。
     handoff: str
-    #: resolved_by_ai / handed_off_to_human / awaiting_user
+    #: resolved_by_ai / handed_off_to_human
     status: str
 
     notifications: Annotated[list[dict[str, Any]], operator.add]

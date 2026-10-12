@@ -1,7 +1,9 @@
 .venv/
 __pycache__/
 *.pyc
-.chroma/
+.chroma_db/
 .pytest_cache/
 .env
-
+data/poc_results_example.csv
+data/poc_results.csv
+data/poc_results.jsonl

@@ -2,6 +2,16 @@
 
 Markdown の社内ドキュメントを見出し単位のチャンクに分割し、多言語の
 埋め込みモデルでベクトル化して ChromaDB に格納する。
+
+検索は 2 段構えにしている。
+
+1. ``DocumentStore``（bi-encoder）… 問い合わせと文書を別々にベクトル化し、
+   コサイン類似度で候補を広く拾う。文書側は事前計算できるので高速。
+   ただし「話題の近さ」しか測れず、スコアの絶対値は問い合わせをまたいで
+   比較できない（無関係な文でも 0.75 程度は出る）。
+2. ``Reranker``（cross-encoder）… 問い合わせと文書を連結して一体で読み、
+   「この問いに答えているか」を採点する。事前計算はできないが、候補数件なら
+   十分速い。スコアは問い合わせをまたいで比較できるので、閾値判定はこちらで行う。
 """
 
 from __future__ import annotations
@@ -96,17 +106,22 @@ class DocumentStore:
 
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
+        # チャンクに分割
         chunks = load_documents(settings.document_dir)
+        # 設定したEmbeddingモデルの定義
         self._embedding: EmbeddingFunction = SentenceTransformerEmbedding(settings.embedding_model)
+        # ベクトルの保存先（定義されていない場合：メモリ上、されている場合、定義されているパス上）
         if settings.persist_dir is not None:
             client = chromadb.PersistentClient(path=str(settings.persist_dir))
         else:
             client = chromadb.EphemeralClient()
+        # ベクトルデータの取得
         self._collection = client.get_or_create_collection(
             name=settings.collection_name,
             embedding_function=self._embedding,
             configuration={"hnsw": {"space": "cosine"}},
         )
+        # ベクトルデータがない場合は、ベクトル化
         if self._collection.count() == 0:
             self._index(chunks)
 
@@ -155,3 +170,37 @@ class DocumentStore:
                 }
             )
         return candidates
+
+
+class Reranker:
+    """cross-encoder で候補を採点し直す（二段構えの 2 段目）。
+
+    ``DocumentStore.search()`` が返した候補を受け取り、``rerank_score`` を付けて
+    降順に並べ替える。採否の判定はこのスコアに対して行う。
+    """
+
+    def __init__(self, settings: Settings) -> None:
+        from sentence_transformers import CrossEncoder  # 遅延 import（モデルが重いため）
+
+        self._settings = settings
+        # cross-encoder には入力長の上限がある。超えた分は切り捨てられる。
+        self._model = CrossEncoder(settings.reranker_model, max_length=512)
+
+    @staticmethod
+    def _pair_text(candidate: dict[str, Any]) -> str:
+        """採点に渡す文書側のテキスト。見出しを付けて文脈を補う。"""
+
+        return f"{candidate['title']}\n{candidate['text']}"
+
+    def rerank(self, query: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """``rerank_score`` を付けて降順に並べ替えた候補を返す。"""
+
+        if not candidates:
+            return []
+        scores = self._model.predict([(query, self._pair_text(c)) for c in candidates])
+        reranked = [
+            {**candidate, "rerank_score": round(float(score), 4)}
+            for candidate, score in zip(candidates, scores)
+        ]
+        reranked.sort(key=lambda c: c["rerank_score"], reverse=True)
+        return reranked

@@ -15,7 +15,7 @@ from .config import Settings
 from .llm import Judge, build_judge
 from .nodes import InquiryNodes
 from .notifier import Notifier
-from .rag import DocumentStore
+from .rag import DocumentStore, Reranker
 from .state import InquiryState
 
 
@@ -105,15 +105,20 @@ class InquiryApp:
         settings: Settings,
         judge: Judge | None = None,
         store: DocumentStore | None = None,
+        reranker: Reranker | None = None,
     ) -> None:
         self.settings = settings
         self.notifier = Notifier(verbose=settings.verbose)
-        # RAG用クラス
+        # RAG 1 段目（bi-encoder）: 候補を広く拾う
         self.store = store or DocumentStore(settings)
+        # RAG 2 段目（cross-encoder）: 候補を採点し直して絞る
+        self.reranker = reranker or Reranker(settings)
         # LLM判断用のクラス
         self.judge = judge or build_judge(settings)
         # ノード関数のクラス
-        self.nodes = InquiryNodes(self.judge, self.store, self.notifier, settings)
+        self.nodes = InquiryNodes(
+            self.judge, self.store, self.reranker, self.notifier, settings
+        )
         # グラフ定義のクラス
         self.graph = build_graph(self.nodes)
         # コンパイル済みグラフ
@@ -124,7 +129,6 @@ class InquiryApp:
         text: str,
         inquirer: str = "社員A",
         inquiry_id: str | None = None,
-        followups: list[str] | None = None,
     ) -> dict[str, Any]:
         """問い合わせ 1 件を処理し、最終状態を返す。"""
 
@@ -133,8 +137,6 @@ class InquiryApp:
             "inquirer": inquirer,
             "original_text": text,
             "inquiry_text": text,
-            "pending_followups": list(followups or []),
-            "clarify_rounds": 0,
             "status": "in_progress",
             "notifications": [],
             "decisions": [],

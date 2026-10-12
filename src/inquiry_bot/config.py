@@ -18,20 +18,24 @@ DATA_DIR = PROJECT_ROOT / "data"
 DOCUMENT_PDF_DIR = DATA_DIR / "documents"
 #: 変換後の Markdown。RAG がベクトル化・検索するのはこちら。
 DOCUMENT_DIR = DATA_DIR / "documents_md"
-SAMPLE_INQUIRY_FILE = DATA_DIR / "sample_inquiries.jsonl"
 ENV_FILE = PROJECT_ROOT / ".env"
 
 #: 問い合わせ対応に利用する LLM。
 DEFAULT_MODEL = "claude-opus-5"
-#: RAG 用の埋め込みモデル。
+#: RAG 用の埋め込みモデル（bi-encoder）。広く速く候補を拾う一次検索に使う。
 DEFAULT_EMBEDDING_MODEL = "intfloat/multilingual-e5-small"
+#: リランク用のモデル（cross-encoder）。問い合わせと文書を一体で読み、
+#: 「話題が近いか」ではなく「この問いに答えているか」を採点する。
+DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
 #: 分類系は思考を浅くしてコストを抑える（low|medium|high|xhigh|max）。
 DEFAULT_EFFORT = "low"
-#: RAG が返す候補の上限。閾値以上を「すべて」根拠に使うため、1 件想定より広く取る。
-DEFAULT_RETRIEVAL_TOP_K = 5
-#: 自動回答の根拠に採用する類似度スコアの下限。
-#: scripts/measure_rag_scores.py の実測（正解ラベル別の top1 スコア分布）で決めた値。
-DEFAULT_SCORE_THRESHOLD = 0.90
+#: 一次検索（bi-encoder）が返す候補数。ここでは絞り込まず、広めに拾ってリランクへ渡す。
+DEFAULT_RETRIEVAL_TOP_K = 20
+#: 自動回答の根拠に採用するリランクスコアの下限。
+#: scripts/measure_rag_scores.py の実測（正解ラベル別のスコア分布）で決めた値。
+DEFAULT_SCORE_THRESHOLD = 0.5
+#: 閾値を超えていても、根拠として回答生成に渡す上限件数。
+DEFAULT_RERANK_TOP_K = 5
 
 #: 車両事故時に提示する連絡先（モックデータ）。
 LEASE_COMPANY = {"name": "〇〇リース株式会社 事故受付センター", "tel": "0120-000-111"}
@@ -64,17 +68,19 @@ class Settings:
     enable_fallbacks: bool = True
 
     embedding_model: str = DEFAULT_EMBEDDING_MODEL
+    reranker_model: str = DEFAULT_RERANKER_MODEL
     collection_name: str = "internal_documents"
     document_dir: Path = DOCUMENT_DIR
     #: None ならインメモリ、パス指定で ChromaDB を永続化。
-    persist_dir: Path | None = None
+    persist_dir: Path | None = Path(".chroma_db")
+    #: 一次検索が返す候補数（絞り込みはリランクに任せるので広めに取る）。
     retrieval_top_k: int = DEFAULT_RETRIEVAL_TOP_K
-    #: この類似度スコア以上の候補を、すべて自動回答の根拠に使う。
+    #: このリランクスコア以上の候補を、自動回答の根拠に使う。
     #: 0 件なら社内ドキュメントでは回答できないと判断して IT 判定へ回す。
     document_score_threshold: float = DEFAULT_SCORE_THRESHOLD
+    #: 閾値を超えていても、根拠として渡すのはリランク上位この件数まで。
+    rerank_top_k: int = DEFAULT_RERANK_TOP_K
 
-    #: 追加説明を要求する最大回数（超えたら人へエスカレーション）。
-    max_clarify_rounds: int = 2
     verbose: bool = False
 
     @classmethod
@@ -88,17 +94,23 @@ class Settings:
                 f"ANTHROPIC_API_KEY が設定されていません。{ENV_FILE} に記載してください"
                 "（.env.example を参照）。"
             )
+        persist_dir_str = os.environ.get("PERSIST_DIR", ".chroma_db")
+        persist_dir = Path(persist_dir_str) if persist_dir_str.lower() != "none" else None
+
         values: dict[str, object] = {
             "api_key": api_key,
             "model": os.environ.get("ANTHROPIC_MODEL", DEFAULT_MODEL),
             "effort": os.environ.get("ANTHROPIC_EFFORT", DEFAULT_EFFORT),
             "embedding_model": os.environ.get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL),
+            "reranker_model": os.environ.get("RERANKER_MODEL", DEFAULT_RERANKER_MODEL),
             "retrieval_top_k": int(
                 os.environ.get("RETRIEVAL_TOP_K", DEFAULT_RETRIEVAL_TOP_K)
             ),
             "document_score_threshold": float(
                 os.environ.get("DOCUMENT_SCORE_THRESHOLD", DEFAULT_SCORE_THRESHOLD)
             ),
+            "rerank_top_k": int(os.environ.get("RERANK_TOP_K", DEFAULT_RERANK_TOP_K)),
+            "persist_dir": persist_dir,
         }
         values.update(overrides)
         return cls(**values)  # type: ignore[arg-type]

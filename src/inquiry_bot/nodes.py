@@ -7,20 +7,20 @@ from __future__ import annotations
 
 from typing import Any
 
-from langgraph.graph import END
 from pydantic import BaseModel
 
 from .config import GENERAL_AFFAIRS, INSURANCE_COMPANY, IT_OFFICE, LEASE_COMPANY, Settings
 from .llm import Judge
 from .notifier import Notification, Notifier
-from .rag import DocumentStore
+from .rag import DocumentStore, Reranker
 from .schemas import DocumentThresholdDecision
 from .state import InquiryState
 
 #: ノード名 -> (PoC 計画上の ID, 説明)。スライドの★に対応する。
 POC_TARGETS: dict[str, tuple[str, str]] = {
     "classify_priority": ("A-①", "ハラスメント・車両事故の検出"),
-    "search_documents": ("A-②", "社内ドキュメントに記載されているかの判定（RAG）"),
+    "search_documents": ("A-②", "社内ドキュメントの検索とリランク（RAG）"),
+    "judge_document": ("A-②", "その文書で自己解決できるかの判定"),
     "answer_from_document": ("A-②", "社内ドキュメントに基づく自動回答"),
     "classify_it": ("A-①", "IT 関係の検出"),
     "it_triage": ("A-③", "ベンダー対応の必要性の一次判断"),
@@ -36,11 +36,13 @@ class InquiryNodes:
         self,
         judge: Judge,
         store: DocumentStore,
+        reranker: Reranker,
         notifier: Notifier,
         settings: Settings,
     ) -> None:
         self.judge = judge
         self.store = store
+        self.reranker = reranker
         self.notifier = notifier
         self.settings = settings
 
@@ -65,6 +67,9 @@ class InquiryNodes:
 
     # ------------------------------------------------------------------
     # 入口：問い合わせ内容が十分か？（AI が判断 / A-⑤）
+    #
+    # 判定結果は PoC 評価用のログに残すだけで、分岐には使わない
+    # （追加説明を求めて入口へ戻すループはフローから外したため）。
     # ------------------------------------------------------------------
 
     def intake(self, state: InquiryState) -> dict[str, Any]:
@@ -73,69 +78,6 @@ class InquiryNodes:
         return {
             "decisions": [self._decision("intake", decision)],
             "trace": [f"intake: sufficient={decision.sufficient}"],
-        }
-
-    def route_sufficiency(self, state: InquiryState) -> str:
-        last = state["decisions"][-1]["output"]
-        if last.get("sufficient"):
-            return "classify_priority"
-        if state.get("clarify_rounds", 0) >= self.settings.max_clarify_rounds:
-            # 追加説明を求めても揃わない場合は人へ回す（無限ループの防止）。
-            return "escalate_incomplete"
-        return "request_details"
-
-    # ------------------------------------------------------------------
-    # 具体的な状況説明を追加するよう要求する（AI が対応 / A-⑤）
-    # ------------------------------------------------------------------
-
-    def request_details(self, state: InquiryState) -> dict[str, Any]:
-        question = state["decisions"][-1]["output"].get("follow_up_question", "")
-        notification = self._notify(
-            to=state.get("inquirer", "問い合わせ者"),
-            subject="【自動応答】追加の情報をお知らせください",
-            body=question,
-            kind="reply",
-        )
-        rounds = state.get("clarify_rounds", 0) + 1
-        followups = list(state.get("pending_followups", []))
-
-        update: dict[str, Any] = {
-            "clarify_rounds": rounds,
-            "reply": question,
-            "notifications": [notification],
-            "trace": [f"request_details: round={rounds}"],
-        }
-        if followups:
-            # モックでは、あらかじめ用意した追加説明を問い合わせ者の返信とみなして
-            # 本文に追記し、入口の判定へ戻す（フロー図のループに対応）。
-            answer = followups.pop(0)
-            update["pending_followups"] = followups
-            update["inquiry_text"] = f"{state['inquiry_text']}\n【追加説明】{answer}"
-            update["trace"].append("request_details: 追加説明を受信")
-        else:
-            update["status"] = "awaiting_user"
-            update["category"] = "awaiting_details"
-        return update
-
-    def route_after_request(self, state: InquiryState) -> str:
-        """追加説明が得られたら入口へ戻し、得られなければ返信して終了する。"""
-
-        return "intake" if state.get("status") != "awaiting_user" else END
-
-    def escalate_incomplete(self, state: InquiryState) -> dict[str, Any]:
-        """追加説明を求めても情報が揃わなかった場合の逃がし先。"""
-
-        notification = self._notify(
-            to=GENERAL_AFFAIRS,
-            subject="【要確認】情報不足のまま滞留している問い合わせ",
-            body=f"{self.settings.max_clarify_rounds} 回の追加説明依頼でも情報が揃いませんでした。\n\n{state['inquiry_text']}",
-        )
-        return {
-            "category": "awaiting_details",
-            "status": "handed_off_to_human",
-            "handoff": "総務部の担当者が問い合わせ者に直接確認する",
-            "notifications": [notification],
-            "trace": ["escalate_incomplete: 総務部へエスカレーション"],
         }
 
     # ------------------------------------------------------------------
@@ -204,38 +146,73 @@ class InquiryNodes:
     # ------------------------------------------------------------------
 
     def search_documents(self, state: InquiryState) -> dict[str, Any]:
-        # RAG検索→ヒットした候補を取得
-        candidates = self.store.search(state["inquiry_text"])
-        # 類似度スコアが閾値以上の候補を、すべて自動回答の根拠に使う。
-        # （旧方式の judge.judge_document による LLM 判定は残置しているが呼ばない）
+        """社内ドキュメントで自動回答できるかを 3 段階で判定する。
+
+        1. 一次検索（bi-encoder）… 候補を広く拾う。ここでは絞り込まない。
+        2. リランク（cross-encoder）… 問い合わせと文書を一体で読んで採点し直し、
+           閾値で関連の薄い候補を落とす。
+        3. AI 判断（Claude）… 残った候補を読み、「作業依頼ではないか」
+           「その文書だけで問い合わせ者の用が足りるか」を判断する。
+
+        3 が必要なのは、リランカーが測れるのは関連度までだからである。
+        「G-Order の権限を変更してください」に操作マニュアルは強く関連するが、
+        案内しても権限は変わらない。関連度と自己解決可能性は別物なので分けて判定する。
+        """
+
+        inquiry = state["inquiry_text"]
+        reranked = self.reranker.rerank(inquiry, self.store.search(inquiry))
+
         threshold = self.settings.document_score_threshold
-        # スコアが閾値以上のRAG検索結果をリスト化
-        selected = [c for c in candidates if c["score"] >= threshold]
-        # TODO: 最高スコアの抽出ではなく、スコアのリストを作成したほうがいい？
-        top_score = candidates[0]["score"] if candidates else 0.0
-        # 閾値による自動回答可能性の判断
-        decision = DocumentThresholdDecision(
-            found=bool(selected),
-            document_ids=[c["document_id"] for c in selected],  # List
+        shortlist = [c for c in reranked if c["rerank_score"] >= threshold]
+        shortlist = shortlist[: self.settings.rerank_top_k]
+        top_score = reranked[0]["rerank_score"] if reranked else 0.0
+
+        stage1 = DocumentThresholdDecision(
+            found=bool(shortlist),
+            document_ids=[c["document_id"] for c in shortlist],
             threshold=threshold,
             top_score=top_score,
             reason=(
-                f"類似度 {threshold} 以上の候補が {len(selected)} 件"
-                f"（候補 {len(candidates)} 件・最高スコア {top_score:.3f}）"
+                f"リランクスコア {threshold} 以上の候補が {len(shortlist)} 件"
+                f"（候補 {len(reranked)} 件・最高スコア {top_score:.3f}）"
             ),
         )
-        # RAG検索結果、参照ドキュメントID、判断結果一覧、回答可能性の判断結果
+        decisions = [self._decision("search_documents", stage1)]
+        trace = [
+            f"search_documents: shortlist={len(shortlist)}/{len(reranked)} "
+            f"rerank_top={top_score:.3f} threshold={threshold}"
+        ]
+
+        if not shortlist:
+            # 関連する候補が無い時点で確定するので、LLM は呼ばない（コスト削減）。
+            return {
+                "retrieved": reranked,
+                "cited_document_ids": [],
+                "cited_document_id": "",
+                "decisions": decisions,
+                "trace": trace + ["judge_document: 候補なしのためスキップ（found=False）"],
+            }
+
+        verdict = self.judge.judge_document(inquiry, shortlist)
+        # 根拠は LLM が選んだものに限る（候補として渡しただけの文書は使わない）。
+        shortlist_ids = [c["document_id"] for c in shortlist]
+        cited_ids: list[str] = []
+        if verdict.found:
+            cited_ids = [i for i in verdict.document_ids if i in shortlist_ids]
+            # 回答できると判断したのに ID の指定が無い／不正な場合は候補をそのまま使う。
+            cited_ids = cited_ids or shortlist_ids
+        decisions.append(self._decision("judge_document", verdict))
+        trace.append(
+            f"judge_document: found={verdict.found} type={verdict.inquiry_type} "
+            f"cited={len(cited_ids)}"
+        )
         return {
-            # 閾値未満の候補も分析用に残す。 TODO: 閾値未満は不要かも
-            "retrieved": candidates,
-            "cited_document_ids": decision.document_ids,
-            "cited_document_id": decision.document_ids[0] if decision.document_ids else "",
-            "decisions": [self._decision("search_documents", decision)],
-            "trace": [
-                f"search_documents: found={decision.found} "
-                f"selected={len(selected)}/{len(candidates)} "
-                f"top={top_score:.3f} threshold={threshold}"
-            ],
+            # 閾値未満の候補も分析用に残す（リランク順）。
+            "retrieved": reranked,
+            "cited_document_ids": cited_ids,
+            "cited_document_id": cited_ids[0] if cited_ids else "",
+            "decisions": decisions,
+            "trace": trace,
         }
 
     # RAG検索後の条件分岐
@@ -290,6 +267,7 @@ class InquiryNodes:
     # 4) IT 関係：ベンダー対応が必要かを一次判断する（A-③ ★PoC 対象）。
     def it_triage(self, state: InquiryState) -> dict[str, Any]:
         decision = self.judge.judge_vendor(state["inquiry_text"])
+        # TODO: categoryを排除する（まだ最終分岐していないため）
         return {
             "category": "it",
             "it_route": "vendor" if decision.vendor_required else "internal",
@@ -314,6 +292,7 @@ class InquiryNodes:
             kind="request",
         )
         return {
+            "category": "it_vendor_handoff",
             "status": "handed_off_to_human",
             "reply": "お問い合わせ内容を情報管理室へ連携しました。担当者よりご連絡いたします。",
             "handoff": "情報管理室の担当者がベンダー対応の要否を最終判断し、必要ならベンダー会社へ依頼（人が最終判断）",
@@ -331,6 +310,7 @@ class InquiryNodes:
             kind="request",
         )
         return {
+            "category": "it_internal_handoff",
             "status": "handed_off_to_human",
             "reply": "お問い合わせ内容を情報管理室へ連携しました。担当者よりご連絡いたします。",
             "handoff": "情報管理室の担当者が対応を引き継ぐ（人が担当）",

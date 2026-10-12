@@ -30,13 +30,16 @@ from inquiry_bot.schemas import (  # noqa: E402
     strict_schema,
 )
 
+#: 採否は ``rerank_score``（cross-encoder のスコア）で決まる。``score``（コサイン
+#: 類似度）は 1 段目の並び順を決めるだけで、閾値判定には使われない。
 SAMPLE_DOCUMENT = {
     "document_id": "paid_leave#1",
     "title": "年次有給休暇 取扱規程（抜粋） - 申請期限",
     "source": "paid_leave.md",
     "text": "## 申請期限\n取得予定日の 3 営業日前までに申請してください。",
-    #: 既定の閾値（Settings.document_score_threshold）より低いので自動回答されない。
     "score": 0.82,
+    #: 既定の閾値（Settings.document_score_threshold）より低いので自動回答されない。
+    "rerank_score": 0.1,
 }
 SECOND_DOCUMENT = {
     "document_id": "paid_leave#2",
@@ -44,6 +47,7 @@ SECOND_DOCUMENT = {
     "source": "paid_leave.md",
     "text": "## 繁忙期の扱い\n繁忙期は 5 営業日前までに申請してください。",
     "score": 0.93,
+    "rerank_score": 0.95,
 }
 
 
@@ -64,8 +68,20 @@ class StubJudge(Judge):
         return self.answers.get("priority", PriorityDecision(label="other", confidence=0.9, reason="該当なし"))
 
     def judge_document(self, inquiry: str, candidates: list[dict[str, Any]]) -> DocumentDecision:
-        # 現在のフローは類似度の閾値で判定するため呼ばれない（切り戻し用に残置）。
-        return self.answers.get("document", DocumentDecision(found=False, document_id="", reason="該当なし"))
+        """既定では「候補すべてで自己解決できる質問」とみなす。
+
+        依頼と判定させたい場合は ``document=`` で差し替える。
+        """
+
+        return self.answers.get(
+            "document",
+            DocumentDecision(
+                inquiry_type="question",
+                found=True,
+                document_ids=[c["document_id"] for c in candidates],
+                reason="候補の記載で回答できる",
+            ),
+        )
 
     def answer_from_document(
         self, inquiry: str, documents: list[dict[str, Any]]
@@ -110,6 +126,18 @@ class StubStore:
         return [dict(c) for c in self._candidates]
 
 
+class StubReranker:
+    """候補に埋め込まれた ``rerank_score`` をそのまま使うスタブ。
+
+    実物は cross-encoder モデルを読み込むため、テストでは差し替える。
+    """
+
+    def rerank(self, query: str, candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        reranked = [dict(c, rerank_score=c.get("rerank_score", 0.0)) for c in candidates]
+        reranked.sort(key=lambda c: c["rerank_score"], reverse=True)
+        return reranked
+
+
 def run_once(
     text: str,
     judge: StubJudge | None = None,
@@ -117,7 +145,12 @@ def run_once(
     **kwargs: Any,
 ) -> dict[str, Any]:
     settings = Settings(api_key="test-key")
-    app = InquiryApp(settings, judge=judge or StubJudge(), store=store or StubStore())
+    app = InquiryApp(
+        settings,
+        judge=judge or StubJudge(),
+        store=store or StubStore(),
+        reranker=StubReranker(),
+    )
     return app.run(text, **kwargs)
 
 
@@ -162,11 +195,58 @@ def test_document_answer_cites_source():
 
 def test_document_answer_uses_every_candidate_above_threshold():
     # 閾値以上が複数あれば、すべてを根拠にして回答する。
-    high = dict(SAMPLE_DOCUMENT, score=0.91)
+    high = dict(SAMPLE_DOCUMENT, rerank_score=0.8)
     result = run_once("有給休暇の申請期限は？", store=StubStore([SECOND_DOCUMENT, high]))
 
     assert result["cited_document_ids"] == ["paid_leave#2", "paid_leave#1"]
     assert "3 営業日前" in result["reply"] and "5 営業日前" in result["reply"]
+
+
+def test_rerank_reorders_candidates():
+    """採否も並び順もコサイン類似度ではなくリランクスコアで決まる。"""
+
+    # コサイン類似度では #1 が上位だが、リランクでは #2 が上位になる候補。
+    low_rank = dict(SAMPLE_DOCUMENT, score=0.99, rerank_score=0.7)
+    high_rank = dict(SECOND_DOCUMENT, score=0.60, rerank_score=0.95)
+    result = run_once("有給休暇の申請期限は？", store=StubStore([low_rank, high_rank]))
+
+    assert result["cited_document_ids"] == ["paid_leave#2", "paid_leave#1"]
+    assert [c["document_id"] for c in result["retrieved"]] == ["paid_leave#2", "paid_leave#1"]
+
+
+def test_work_request_is_not_auto_answered():
+    """関連文書があっても、作業依頼なら自動回答せず人へ回す。
+
+    「G-Order の権限を変更してください」に操作マニュアルは強く関連するが、
+    案内しても権限は変わらない。リランクを通過しても AI 判断でここを止める。
+    """
+
+    judge = StubJudge(
+        document=DocumentDecision(
+            inquiry_type="request",
+            found=False,
+            document_ids=[],
+            reason="担当者の作業が必要な依頼のため自動回答しない",
+        ),
+        it=ITDecision(is_it=True, reason="システムの権限変更"),
+    )
+    # リランクスコアは閾値を大きく超えている（＝関連度は高い）。
+    result = run_once("G-Orderの権限を変更してください", judge, store=StubStore([SECOND_DOCUMENT]))
+
+    assert result["category"] == "it_internal_handoff"
+    assert result["cited_document_ids"] == []
+    verdict = next(d for d in result["decisions"] if d["node"] == "judge_document")
+    assert verdict["output"]["inquiry_type"] == "request"
+
+
+def test_judge_document_is_skipped_when_nothing_passes_threshold():
+    """閾値を超える候補が無ければ、LLM を呼ばずに打ち切る（コスト削減）。"""
+
+    judge = StubJudge(it=ITDecision(is_it=True, reason="システム"))
+    result = run_once("有給休暇の申請期限は？", judge, store=StubStore([SAMPLE_DOCUMENT]))
+
+    assert result["category"] == "it_internal_handoff"
+    assert not any(d["node"] == "judge_document" for d in result["decisions"])
 
 
 def test_document_below_threshold_falls_through_to_it_classification():
@@ -174,7 +254,7 @@ def test_document_below_threshold_falls_through_to_it_classification():
     judge = StubJudge(it=ITDecision(is_it=True, reason="システム"))
     result = run_once("有給休暇の申請期限は？", judge, store=StubStore([SAMPLE_DOCUMENT]))
 
-    assert result["category"] == "it"
+    assert result["category"] == "it_internal_handoff"
     assert result["cited_document_ids"] == []
 
 
@@ -185,7 +265,9 @@ def test_it_vendor_route():
     )
     result = run_once("販売管理システムが復旧しません。", judge)
 
-    assert result["category"] == "it" and result["it_route"] == "vendor"
+    # category は終端ノードが設定する。it_route は it_triage の一次判断。
+    assert result["category"] == "it_vendor_handoff" and result["it_route"] == "vendor"
+    assert result["status"] == "handed_off_to_human"
     assert result["notifications"][0]["to"] == "情報管理室 担当"
     assert "最終判断" in result["handoff"]
 
@@ -194,7 +276,8 @@ def test_it_internal_route():
     judge = StubJudge(it=ITDecision(is_it=True, reason="パスワード"))
     result = run_once("パスワードをリセットしてください。", judge)
 
-    assert result["category"] == "it" and result["it_route"] == "internal"
+    assert result["category"] == "it_internal_handoff" and result["it_route"] == "internal"
+    assert result["status"] == "handed_off_to_human"
 
 
 def test_out_of_scope_gets_warning():
@@ -216,33 +299,23 @@ def test_department_routing():
     assert result["notifications"][0]["to"] == "人事部 担当"
 
 
-# --- 追加説明のループ --------------------------------------------------------
+# --- 入口の十分性判定 --------------------------------------------------------
 
 
-def test_insufficient_inquiry_waits_for_user():
-    result = run_once("確認をお願いします。", StubJudge(sufficiency=[insufficient()]))
+def test_sufficiency_is_logged_but_does_not_branch():
+    """情報不足でも分岐せず、そのまま分類へ進む。
 
-    assert result["status"] == "awaiting_user"
-    assert result["category"] == "awaiting_details"
-    assert result["notifications"][0]["kind"] == "reply"
+    追加説明を求めて入口へ戻すループはフローから外したため、intake の判定結果は
+    PoC 評価用のログに残るだけになっている。
+    """
 
-
-def test_followup_reenters_the_flow():
     judge = StubJudge(sufficiency=[insufficient()], it=ITDecision(is_it=True, reason="プリンタ"))
-    result = run_once("見てほしいです。", judge, followups=["会議室のプリンタが紙詰まりです。"])
+    result = run_once("見てほしいです。", judge)
 
-    assert result["category"] == "it"
-    assert result["clarify_rounds"] == 1
-    assert "会議室のプリンタ" in result["inquiry_text"]
-
-
-def test_repeated_insufficiency_escalates():
-    judge = StubJudge(sufficiency=[insufficient(), insufficient(), insufficient()])
-    result = run_once("お願いします。", judge, followups=["すみません。", "至急お願いします。"])
-
-    assert result["category"] == "awaiting_details"
+    assert result["category"] == "it_internal_handoff"
     assert result["status"] == "handed_off_to_human"
-    assert result["notifications"][-1]["to"] == "総務部 問い合わせ担当"
+    intake = next(d for d in result["decisions"] if d["node"] == "intake")
+    assert intake["output"]["sufficient"] is False
 
 
 # --- PoC 評価用のログ --------------------------------------------------------
